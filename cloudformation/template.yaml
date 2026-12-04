@@ -1,137 +1,246 @@
 AWSTemplateFormatVersion: '2010-09-09'
 
-Description: 'Root CloudFormation template that invokes a nested S3 bucket stack'
+Description: 'Nested stack template that creates an Amazon Bedrock AgentCore Runtime'
 
 Metadata:
   AWS::CloudFormation::Interface:
     ParameterGroups:
       - Label:
-          default: "Nested Stack Configuration"
-        Parameters:
-          - NestedStacksS3BucketName
-      - Label:
-          default: "Common Bucket Configuration"
+          default: "Naming Configuration"
         Parameters:
           - ProjectName
+          - AgentRuntimeBaseName
           - Environment
-      - Label:
-          default: "Bucket Configuration"
-        Parameters:
-          - BucketBaseName
-      - Label:
-          default: "Encryption Configuration"
-        Parameters:
-          - KmsKey
-          - EnableBucketKey
-      - Label:
-          default: "Advanced Configuration"
-        Parameters:
           - CiSuffix
+      - Label:
+          default: "Runtime Configuration"
+        Parameters:
+          - RoleArn
+          - ProtocolConfiguration
     ParameterLabels:
-      NestedStacksS3BucketName:
-        default: "S3 Bucket Name"
       ProjectName:
         default: "Project Name"
-      BucketBaseName:
-        default: "Bucket Base Name"
+      AgentRuntimeBaseName:
+        default: "Agent Runtime Base Name"
       Environment:
         default: "Environment"
       CiSuffix:
         default: "CI Suffix"
-      KmsKey:
-        default: "KMS Key (ARN / Alias)"
-      EnableBucketKey:
-        default: "Enable S3 Bucket Key"
+      RoleArn:
+        default: "Execution Role ARN"
+      ProtocolConfiguration:
+        default: "Protocol"
 
 Parameters:
-  NestedStacksS3BucketName:
-    Type: String
-    Default: "subhamay-cfn-templates-bucket-270453428528-us-east-1"
-    Description: "S3 bucket name where the nested CloudFormation template is stored"
-    MinLength: 3
-    MaxLength: 63
-    AllowedPattern: "^[a-z0-9][a-z0-9.-]*[a-z0-9]$"
-    ConstraintDescription: "S3 bucket name must be 3-63 characters, start and end with lowercase letter or number, and can contain hyphens and dots"
 
   ProjectName:
     Type: String
-    Default: "ztc-etl"
-    Description: "Project name to use as a bucket prefix"
+    Default: cfn-nested
+    Description: "Project name to use as a stream name prefix"
     MinLength: 1
     MaxLength: 20
     AllowedPattern: "^[a-z0-9-]+$"
     ConstraintDescription: "Project name must be lowercase letters, numbers, and hyphens only"
 
-  BucketBaseName:
+  AgentRuntimeBaseName:
     Type: String
-    Default: "csv-raw-data"
+    Default: agentcore_runtime
     MinLength: 1
-    MaxLength: 20
-    AllowedPattern: "^[a-z0-9.-]+$"
-    ConstraintDescription: "Bucket base name must be 1-20 characters and can only contain lowercase letters, numbers, hyphens, and dots"
-    Description: Base name for the S3 bucket (account ID, environment, and region will be appended)
+    MaxLength: 40
+    AllowedPattern: "^[a-zA-Z0-9_.-]+$"
+    ConstraintDescription: "Stream base name may contain letters, numbers, underscores, periods and hyphens only"
+    Description: Base name for the Kinesis stream (account ID, environment, and region will be appended)
 
-  KmsKey:
+  ContainerUri:
+    Type: String
+    Default: "123456789012.dkr.ecr.us-east-1.amazonaws.com/dummy:latest"
+    Description: "ECR image URI for the agent container. Required when CiSuffix is empty; ignored when CiSuffix is set (the CI repository is used)"
+    AllowedPattern: "^((([0-9]{12})\\.dkr\\.ecr\\.([a-z0-9-]+)\\.([a-z0-9-]+(?:\\.[a-z0-9-]+)+)|public\\.ecr\\.aws)/.+)?$"
+    ConstraintDescription: "Must be empty or an Amazon ECR image URI (private or public)"
+
+  RoleArn:
     Type: String
     Default: ""
-    AllowedPattern: "^(alias/[a-zA-Z0-9_-]+|arn:aws:kms:[a-z0-9-]+:[0-9]+:key/[a-zA-Z0-9-]+|[a-zA-Z0-9_-]+)?$"
-    ConstraintDescription: "KMS Key can be a key name (e.g., my-key, auto-converted to alias/my-key), a KMS key alias (e.g., alias/my-key), or a full KMS key ARN (e.g., arn:aws:kms:region:account:key/key-id), or leave empty for no KMS encryption"
-    Description: "Optional KMS Key for S3 bucket encryption. Accepts: key name (my-key), alias (alias/my-key), or ARN (arn:aws:kms:region:account:key/key-id). Plain key names are auto-converted to aliases."
+    Description: "Optional ARN of an existing IAM execution role for the AgentCore Runtime. Leave empty to create one"
+    AllowedPattern: "^(arn:aws(-[^:]+)?:iam::[0-9]{12}:role/.+)?$"
+    ConstraintDescription: "Must be empty or a valid IAM role ARN"
 
-  EnableBucketKey:
+  ProtocolConfiguration:
     Type: String
-    Default: "false"
+    Default: "HTTP"
     AllowedValues:
-      - "true"
-      - "false"
-    Description: "Enable S3 Bucket Key for KMS encryption cost optimization (only applicable when KmsKey is provided)"
+      - "HTTP"
+      - "MCP"
+      - "A2A"
+      - "AGUI"
+    Description: "Server protocol the agent runtime uses"
 
   Environment:
     Type: String
     Default: devl
-    Description: "Deployment environment for the S3 bucket"
+    AllowedValues:
+      - devl
+      - prod
+      - test
+    Description: "Deployment environment for the Kinesis stream"
 
   CiSuffix:
     Type: String
     Default: ""
-    Description: "Optional CI suffix to append to the bucket name"
+    Description: "Optional CI suffix to append to the stream name"
+
+Rules:
+  ContainerUriRequiredWithoutCiSuffix:
+    RuleCondition: !Equals [!Ref CiSuffix, ""]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref ContainerUri, ""]]
+        AssertDescription: "ContainerUri is required when CiSuffix is empty"
+
+Conditions:
+  HasCiSuffix: !Not [!Equals [!Ref CiSuffix, ""]]
+  NoRoleArn: !Equals [!Ref RoleArn, ""]
 
 Resources:
-  S3BucketNestedStack:
-    Type: AWS::CloudFormation::Stack
+  # Execution role for the runtime, created only when RoleArn is not supplied.
+  AgentCoreExecutionRole:
+    Type: AWS::IAM::Role
+    Condition: NoRoleArn
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "Execution role the AgentCore Runtime assumes to pull its container image, write logs and metrics, and invoke Bedrock models; created only when no existing RoleArn is supplied"
+        must:
+          - "Trust policy must allow the bedrock-agentcore.amazonaws.com service principal to assume the role"
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: bedrock-agentcore.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:*"
+      Policies:
+        - PolicyName: AgentCoreRuntimeAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: PullContainerImage
+                Effect: Allow
+                Action:
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:BatchCheckLayerAvailability
+                Resource: !If
+                  - HasCiSuffix
+                  - !GetAtt ECRRepositoryCI.Arn
+                  - "*"
+              - Sid: GetEcrAuthorizationToken
+                Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Sid: WriteLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                  - logs:DescribeLogStreams
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/runtimes/*"
+              - Sid: DescribeLogGroups
+                Effect: Allow
+                Action: logs:DescribeLogGroups
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:*"
+              - Sid: PublishTracesAndMetrics
+                Effect: Allow
+                Action:
+                  - xray:PutTraceSegments
+                  - xray:PutTelemetryRecords
+                  - cloudwatch:PutMetricData
+                Resource: "*"
+              - Sid: InvokeBedrockModels
+                Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                Resource: "*"
+
+  # Repository for CI builds: deleted with the stack.
+  ECRRepositoryCI:
+    Type: AWS::ECR::Repository
+    Condition: HasCiSuffix
     DeletionPolicy: Delete
     UpdateReplacePolicy: Delete
     Metadata:
       com.aws.cloudformation.Context:
-        why: "Invokes the nested S3 bucket CloudFormation template to create a versioned, encrypted S3 bucket with public access blocking and optional logging/website configuration"
+        why: "Stores the agent container image built by the CI pipeline for CI deployments; deleted with the stack"
         must:
-          - "Nested template must be accessible at the specified S3 location"
-          - "IAM principal must have s3:GetObject permission on the template S3 bucket"
-          - "CloudFormation service must have permission to assume the required IAM role for S3 and KMS operations"
+          - "AgentCoreRuntime pulls the :latest tag of this repository, so an image must be pushed here before the runtime can be created"
     Properties:
-      TemplateURL: !Sub https://${NestedStacksS3BucketName}.s3.us-east-1.amazonaws.com/cfn-nested-aws-s3-bucket/template.yaml
-      Parameters:
-        ProjectName: !Ref ProjectName
-        BucketBaseName: !Ref BucketBaseName
-        KmsKey: !Ref KmsKey
-        EnableBucketKey: !Ref EnableBucketKey
-        Environment: !Ref Environment
-        CiSuffix: !Ref CiSuffix
-      Tags:
-        - Key: ManagedBy
-          Value: RootStack
-        - Key: NestedStackPurpose
-          Value: S3BucketCreation
+      ImageTagMutability: MUTABLE
+      ImageScanningConfiguration:
+        ScanOnPush: true
+
+  AgentCoreRuntime:
+    Type: AWS::BedrockAgentCore::Runtime
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: "Provides a reusable Kinesis Data Stream for nested stack deployments with configurable capacity mode, retention period and KMS encryption"
+        must:
+          - "Must support both ON_DEMAND and PROVISIONED capacity modes"
+          - "Must support optional KMS encryption for sensitive data protection"
+    Properties:
+      # AgentCore runtime names allow only letters, numbers and underscores, so the
+      # hyphen-separated pattern is written with underscores instead.
+      # Example: prj_agnt_123456789012_devl_us_east_1_ci01
+      AgentRuntimeName: !If
+        - HasCiSuffix
+        - !Sub
+          - "${Project}_${AgentRuntimeBaseName}_${Environment}_${Region}_${CiSuffix}"
+          - Project: !Join ["_", !Split ["-", !Ref ProjectName]]
+            Region: !Join ["_", !Split ["-", !Ref "AWS::Region"]]
+        - !Sub
+          - "${Project}_${AgentRuntimeBaseName}_${Environment}_${Region}"
+          - Project: !Join ["_", !Split ["-", !Ref ProjectName]]
+            Region: !Join ["_", !Split ["-", !Ref "AWS::Region"]]
+      AgentRuntimeArtifact:
+        ContainerConfiguration:
+          ContainerUri: !If
+            - HasCiSuffix
+            - !Sub "${ECRRepositoryCI.RepositoryUri}:latest"
+            - !Ref ContainerUri
+      RoleArn: !If
+        - NoRoleArn
+        - !GetAtt AgentCoreExecutionRole.Arn
+        - !Ref RoleArn
+      NetworkConfiguration:
+        NetworkMode: PUBLIC
+      ProtocolConfiguration: !Ref ProtocolConfiguration
+      EnvironmentVariables:
+        AWS_REGION: !Ref AWS::Region
 
 Outputs:
-  NestedStackId:
-    Description: "ID of the nested stack"
-    Value: !Ref S3BucketNestedStack
+  ECRRepositoryUri:
+    Condition: HasCiSuffix
+    Description: "URI of the ECR repository created for CI builds"
+    Value: !GetAtt ECRRepositoryCI.RepositoryUri
 
-  S3BucketName:
-    Description: "Name of the S3 bucket created by the nested stack"
-    Value: !GetAtt S3BucketNestedStack.Outputs.S3BucketName
+  AgentRuntimeArn:
+    Description: "ARN of the AgentCore Runtime"
+    Value: !GetAtt AgentCoreRuntime.AgentRuntimeArn
 
-  S3BucketArn:
-    Description: "ARN of the S3 bucket created by the nested stack"
-    Value: !GetAtt S3BucketNestedStack.Outputs.S3BucketArn
+  AgentRuntimeId:
+    Description: "ID of the AgentCore Runtime"
+    Value: !GetAtt AgentCoreRuntime.AgentRuntimeId
+
+  ExecutionRoleArn:
+    Description: "ARN of the execution role used by the AgentCore Runtime (created or supplied)"
+    Value: !If
+      - NoRoleArn
+      - !GetAtt AgentCoreExecutionRole.Arn
+      - !Ref RoleArn
